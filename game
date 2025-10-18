@@ -1,0 +1,495 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Top-Down 2D Free-Roam — Premium Build</title>
+<style>
+  :root{--ui-bg:rgba(8,10,12,0.65);--panel:#0c0f12;--accent:#ffd166;--muted:#9aa2aa}
+  html,body{height:100%;margin:0;background:#050608;color:#eee;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;}
+  canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:crosshair}
+  #ui{position:fixed;left:12px;top:12px;z-index:20;display:flex;gap:8px;align-items:center}
+  .slot{width:48px;height:48px;border-radius:8px;background:var(--ui-bg);display:flex;align-items:center;justify-content:center;flex-direction:column;cursor:pointer;border:2px solid transparent;padding:4px}
+  .slot.selected{border-color:var(--accent);box-shadow:0 4px 14px rgba(0,0,0,0.6)}
+  #controls{position:fixed;right:12px;top:12px;z-index:20;background:var(--ui-bg);padding:8px;border-radius:8px;display:flex;flex-direction:column;gap:6px;min-width:180px}
+  button{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:6px 8px;border-radius:6px;color:#fff;cursor:pointer}
+  #minimap{position:fixed;right:12px;bottom:12px;z-index:20;background:rgba(0,0,0,0.45);padding:6px;border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,0.6)}
+  #hud{position:fixed;left:12px;bottom:12px;z-index:20;background:var(--ui-bg);padding:8px;border-radius:8px;display:flex;flex-direction:column;gap:6px;min-width:200px}
+  .bar{height:8px;background:rgba(255,255,255,0.06);border-radius:6px;overflow:hidden}
+  .bar .f{height:100%;background:linear-gradient(90deg,#ffd166,#ff6b6b);width:50%}
+  #log{position:fixed;left:12px;bottom:90px;max-width:420px;z-index:20;font-size:13px;color:var(--muted)}
+  #craft{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:80;background:#071018;padding:12px;border-radius:8px;border:1px solid rgba(255,255,255,0.05);display:none;min-width:320px}
+  #craft h3{margin:0 0 8px 0}
+  .recipe{display:flex;gap:8px;align-items:center;margin-bottom:8px;background:rgba(255,255,255,0.02);padding:6px;border-radius:6px}
+  .small{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div id="ui"></div>
+<div id="controls">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <div><b>Day:</b> <span id="dayn">0</span></div>
+    <div><b>Time:</b> <span id="time">00:00</span></div>
+  </div>
+  <div style="display:flex;gap:6px">
+    <button id="btn-craft">Craft</button>
+    <button id="btn-save">Save</button>
+    <button id="btn-load">Load</button>
+    <button id="btn-export">Export</button>
+    <button id="btn-import">Import</button>
+  </div>
+  <div class="small">Tools: <span id="tools-info">—</span></div>
+</div>
+<div id="hud">
+  <div class="small">Health</div>
+  <div class="bar"><div id="hp" class="f" style="width:100%"></div></div>
+  <div class="small">Stamina</div>
+  <div class="bar"><div id="st" class="f" style="width:100%"></div></div>
+</div>
+<div id="log"></div>
+<div id="minimap"><canvas id="mm" width="140" height="140" style="display:block"></canvas></div>
+
+<div id="craft">
+  <h3>Crafting</h3>
+  <div id="recipes"></div>
+  <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+    <button id="craft-close">Close</button>
+  </div>
+</div>
+
+<canvas id="c"></canvas>
+
+<script>
+// ---------- CONFIG ----------
+const TILE = 32;
+const VIEW_PADDING = 8;
+const WORLD_W = 220;
+const WORLD_H = 220;
+const worldSeed = Math.floor(Math.random()*1e9);
+const BLOCKS = [
+  {id:0,name:'Air',color:null,solid:false},
+  {id:1,name:'Grass',color:'#4CAF50',solid:true},
+  {id:2,name:'Dirt',color:'#8D5524',solid:true},
+  {id:3,name:'Stone',color:'#7f8c8d',solid:true},
+  {id:4,name:'Water',color:'#3498db',solid:false},
+  {id:5,name:'Sand',color:'#e0c06b',solid:true},
+  {id:6,name:'Wood',color:'#a0522d',solid:true},
+  {id:7,name:'Coal',color:'#222',solid:true},
+  {id:8,name:'Torch',color:'#ffb86b',solid:false},
+  {id:9,name:'Chest',color:'#b3865f',solid:true}
+];
+
+// ---------- WORLD GEN ----------
+const world = new Uint8Array(WORLD_W*WORLD_H);
+function idx(x,y){ return y*WORLD_W+x; }
+function inWorld(x,y){ return x>=0 && x<WORLD_W && y>=0 && y<WORLD_H; }
+
+function perlinish(x,y){
+  const n1 = noise(x*0.06, y*0.06);
+  const n2 = noise(x*0.12, y*0.12) * 0.5;
+  const n3 = noise(x*0.28, y*0.28) * 0.25;
+  return n1*0.6 + n2*0.3 + n3*0.1;
+}
+
+// simple pseudo noise using sin for deterministic variety
+function noise(x,y){
+  return (Math.sin((x*12.9898 + y*78.233 + worldSeed)*0.0001)*43758.5453) % 1;
+}
+
+function generateWorld(){
+  for(let y=0;y<WORLD_H;y++){
+    for(let x=0;x<WORLD_W;x++){
+      const n = perlinish(x,y);
+      let b = 0;
+      if(n < 0.35) b = 4;
+      else if(n < 0.44) b = 5;
+      else if(n < 0.72) b = 1;
+      else if(n < 0.86) b = 2;
+      else b = 3;
+      // veins
+      if(b===3 && Math.random() < 0.006) b = 7;
+      world[idx(x,y)] = b;
+      // trees
+      if(b===1 && Math.random() < 0.015){
+        world[idx(x,y)] = 6;
+      }
+    }
+  }
+}
+generateWorld();
+
+// ---------- PLAYER & CAMERA ----------
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let DPR = Math.max(1, window.devicePixelRatio || 1);
+function resize(){ DPR = Math.max(1, window.devicePixelRatio || 1); canvas.width = Math.floor(innerWidth * DPR); canvas.height = Math.floor(innerHeight * DPR); canvas.style.width = innerWidth + 'px'; canvas.style.height = innerHeight + 'px'; ctx.setTransform(DPR,0,0,DPR,0,0); }
+addEventListener('resize', resize); resize();
+
+const player = {x:WORLD_W/2+2, y:WORLD_H/2+2, speed:6, size:0.6, hp:100, stamina:100};
+let cam = {x:player.x - (canvas.width/(TILE*DPR))/2, y:player.y - (canvas.height/(TILE*DPR))/2};
+
+function centerCameraOnPlayer(){ cam.x = player.x - (canvas.width/(TILE*DPR))/2; cam.y = player.y - (canvas.height/(TILE*DPR))/2; }
+centerCameraOnPlayer();
+
+// ---------- INPUT ----------
+const keys = {};
+addEventListener('keydown', e=>{ keys[e.key.toLowerCase()] = true; if(e.key>='1' && e.key<='6'){ selectSlot(parseInt(e.key)-1); } if(e.key===' '){ sprintToggle=true; } });
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; if(e.key===' '){ sprintToggle=false; } });
+
+let isPointerDown=false, rightDown=false, lastPointer=null;
+canvas.addEventListener('pointerdown', e=>{ canvas.setPointerCapture(e.pointerId); isPointerDown=true; if(e.button===2) rightDown=true; lastPointer={x:e.clientX,y:e.clientY}; });
+canvas.addEventListener('pointerup', e=>{ canvas.releasePointerCapture(e.pointerId); if(e.button===2) rightDown=false; isPointerDown=false; lastPointer=null; });
+canvas.addEventListener('contextmenu', e=>e.preventDefault());
+canvas.addEventListener('pointermove', e=>{ if(isPointerDown && lastPointer){ const dx=(lastPointer.x - e.clientX)/(TILE*DPR); const dy=(lastPointer.y - e.clientY)/(TILE*DPR); cam.x += dx; cam.y += dy; lastPointer={x:e.clientX,y:e.clientY}; } mousePos={x:e.clientX,y:e.clientY}; });
+
+let mousePos = {x:0,y:0};
+
+canvas.addEventListener('click', e=>{
+  const tx = Math.floor(cam.x + (e.clientX/(TILE*DPR)));
+  const ty = Math.floor(cam.y + (e.clientY/(TILE*DPR)));
+  if(inWorld(tx,ty)){
+    interactBreak(tx,ty);
+  }
+});
+
+canvas.addEventListener('mouseup', e=>{
+  if(e.button===2){
+    const tx = Math.floor(cam.x + (e.clientX/(TILE*DPR)));
+    const ty = Math.floor(cam.y + (e.clientY/(TILE*DPR)));
+    if(inWorld(tx,ty)) interactPlace(tx,ty);
+  }
+});
+
+// ---------- INTERACTION & TOOLS ----------
+let inventory = {1:0,2:0,3:0,4:0,5:0,6:0,7:0,8:0,9:0}; // counts of block IDs
+let tools = {pickaxe:{dur:100,power:[3,3,5]},axe:{dur:80,power:[1,5,2]},shovel:{dur:60,power:[2,4,1]}};
+let equippedTool = 'pickaxe';
+function interactBreak(tx,ty){
+  const b = world[idx(tx,ty)];
+  if(b===0) return;
+  // decrease durability depending on block hardness (rough)
+  let effectiveness = 1;
+  if(equippedTool === 'pickaxe') effectiveness = 1.5;
+  if(equippedTool === 'axe' && b===6) effectiveness = 2.2;
+  // break instantly for simplicity
+  inventory[b] = (inventory[b]||0) + 1;
+  world[idx(tx,ty)] = 0;
+  addLog('Collected ' + (BLOCKS[b]?.name || b));
+  tools[equippedTool].dur = Math.max(0, tools[equippedTool].dur - Math.ceil(1/effectiveness));
+  updateToolsUI();
+}
+function interactPlace(tx,ty){
+  const selected = selectedSlotId || 1;
+  if(inventory[selected] > 0){
+    // cannot place on non-air or on water
+    if(world[idx(tx,ty)] === 0){
+      world[idx(tx,ty)] = selected;
+      inventory[selected] -= 1;
+      addLog('Placed ' + BLOCKS[selected].name);
+    }
+  } else {
+    addLog('You have no ' + BLOCKS[selected].name);
+  }
+  updateToolsUI();
+}
+
+// ---------- UI / Inventory ----------
+const ui = document.getElementById('ui');
+let selectedSlotId = 1;
+function createUI(){
+  ui.innerHTML = '';
+  for(let i=1;i<=6;i++){
+    const b = BLOCKS[i];
+    const el = document.createElement('div');
+    el.className = 'slot' + (i===selectedSlotId ? ' selected' : '');
+    el.onclick = ()=> selectSlot(i-1);
+    el.innerHTML = '<div style="width:32px;height:32px;border-radius:6px;background:'+ (b.color||'transparent') +';box-shadow:inset 0 -6px rgba(0,0,0,0.15);"></div><span style="font-size:11px;color:var(--muted)">'+b.name+'</span>';
+    ui.appendChild(el);
+  }
+}
+function selectSlot(i){ selectedSlotId = i+1; Array.from(ui.children).forEach((c,idx)=> c.classList.toggle('selected', idx===i)); }
+createUI();
+function updateToolsUI(){ document.getElementById('tools-info').textContent = `Pick:${tools.pickaxe.dur} Axe:${tools.axe.dur} Shovel:${tools.shovel.dur}`; document.getElementById('hp').style.width = player.hp + '%'; document.getElementById('st').style.width = player.stamina + '%'; }
+updateToolsUI();
+
+function addLog(t){ const el=document.getElementById('log'); const l=document.createElement('div'); l.textContent=t; el.prepend(l); while(el.children.length>6) el.removeChild(el.lastChild); }
+
+// ---------- CRAFTING ----------
+const recipes = [
+  {id:8,name:'Torch',requires:{6:1,7:1},gives:{8:4}},
+  {id:9,name:'Chest',requires:{6:8},gives:{9:1}},
+  {id:6,name:'Wood (plank)',requires:{6:1},gives:{6:1}} // dummy to show
+];
+const craftEl = document.getElementById('craft');
+document.getElementById('btn-craft').onclick = ()=>{ renderRecipes(); craftEl.style.display='block'; };
+document.getElementById('craft-close').onclick = ()=> craftEl.style.display='none';
+
+function renderRecipes(){
+  const container = document.getElementById('recipes'); container.innerHTML='';
+  recipes.forEach(r=>{
+    const div = document.createElement('div'); div.className='recipe';
+    const left = document.createElement('div'); left.innerHTML = '<b>'+r.name+'</b><div class="small">Gives: '+Object.values(r.gives)[0]+'</div>';
+    const req = document.createElement('div'); req.style.marginLeft='auto'; req.innerHTML = Object.entries(r.requires).map(([k,v])=>`${BLOCKS[k].name} x${v}`).join('<br/>');
+    const btn = document.createElement('button'); btn.textContent='Craft'; btn.onclick = ()=>{ attemptCraft(r); };
+    div.appendChild(left); div.appendChild(req); div.appendChild(btn);
+    container.appendChild(div);
+  });
+}
+function attemptCraft(r){
+  // check requirements
+  for(const [k,v] of Object.entries(r.requires)){
+    if((inventory[k]|0) < v){ addLog('Missing ' + BLOCKS[k].name); return; }
+  }
+  for(const [k,v] of Object.entries(r.requires)){ inventory[k] -= v; }
+  for(const [k,v] of Object.entries(r.gives)){ inventory[k] = (inventory[k]||0) + v; }
+  addLog('Crafted ' + r.name);
+  updateToolsUI();
+}
+
+// ---------- DAY / NIGHT & LIGHTING ----------
+let day = 1;
+let timeOfDay = 0; // 0..24
+const TIME_SPEED = 0.02; // how fast hours advance per second
+function formatTime(t){ const hh = Math.floor(t); const mm = Math.floor((t - hh) * 60); return String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0'); }
+
+// ---------- ENEMIES ----------
+let enemies = [];
+function spawnEnemiesForNight(){
+  enemies = []; // spawn some around player
+  const count = 6 + Math.floor(Math.random()*6);
+  for(let i=0;i<count;i++){
+    enemies.push({x:player.x + (Math.random()*40-20), y:player.y + (Math.random()*40-20), hp:20, speed:1.6});
+  }
+}
+function enemyAI(dt){
+  enemies.forEach(e=>{
+    // move toward player slowly at night
+    const dx = player.x - e.x; const dy = player.y - e.y;
+    const d = Math.hypot(dx,dy);
+    if(d < 1.2){ player.hp = Math.max(0, player.hp - dt*6); addLog('Hit by enemy!'); }
+    if(d > 1){
+      e.x += (dx/d) * e.speed * dt * (timeOfDay>=18||timeOfDay<6 ? 1.0 : 0.2);
+      e.y += (dy/d) * e.speed * dt * (timeOfDay>=18||timeOfDay<6 ? 1.0 : 0.2);
+    } else {
+      e.x += (Math.random()-0.5)*0.1; e.y += (Math.random()-0.5)*0.1;
+    }
+  });
+}
+
+// ---------- MINIMAP ----------
+const mmCanvas = document.getElementById('mm'); const mmCtx = mmCanvas.getContext('2d');
+function renderMinimap(){
+  const w = mmCanvas.width; const h = mmCanvas.height;
+  const scaleX = WORLD_W / w; const scaleY = WORLD_H / h;
+  const img = mmCtx.createImageData(w,h);
+  for(let yy=0;yy<h;yy++){
+    for(let xx=0;xx<w;xx++){
+      const wx = Math.floor(xx * scaleX);
+      const wy = Math.floor(yy * scaleY);
+      const color = tileColor(world[idx(wx,wy)]) || [8,10,12];
+      const i = (yy*w+xx)*4;
+      img.data[i]=color[0]; img.data[i+1]=color[1]; img.data[i+2]=color[2]; img.data[i+3]=255;
+    }
+  }
+  mmCtx.putImageData(img,0,0);
+  // player marker
+  mmCtx.fillStyle='rgba(255,200,80,0.9)'; mmCtx.fillRect(Math.floor(player.x/scaleX)-2, Math.floor(player.y/scaleY)-2,4,4);
+}
+
+// ---------- SAVE / LOAD / EXPORT ----------
+function saveGame(){
+  const snapshot = {seed: worldSeed, world: Array.from(world), player, inventory, tools, day, timeOfDay};
+  localStorage.setItem('td2_save', JSON.stringify(snapshot));
+  addLog('Game saved locally.');
+}
+function loadGame(){
+  const s = localStorage.getItem('td2_save'); if(!s){ addLog('No save found.'); return; }
+  try{
+    const ss = JSON.parse(s);
+    if(ss.world && ss.world.length === world.length){
+      for(let i=0;i<world.length;i++) world[i]=ss.world[i];
+    }
+    Object.assign(player, ss.player || {});
+    inventory = ss.inventory || inventory;
+    tools = ss.tools || tools;
+    day = ss.day || day;
+    timeOfDay = ss.timeOfDay||timeOfDay;
+    addLog('Game loaded.');
+    updateToolsUI();
+  }catch(e){ addLog('Failed to load: '+ e.message); }
+}
+document.getElementById('btn-save').onclick = saveGame;
+document.getElementById('btn-load').onclick = loadGame;
+document.getElementById('btn-export').onclick = ()=>{
+  const s = JSON.stringify({world:Array.from(world), player, inventory, tools, day, timeOfDay});
+  const blob = new Blob([s],{type:'application/json'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.download = 'td2_save.json'; a.click();
+  URL.revokeObjectURL(url);
+};
+document.getElementById('btn-import').onclick = ()=>{
+  const inp = document.createElement('input'); inp.type='file'; inp.accept='application/json'; inp.onchange = (ev)=>{
+    const f = ev.target.files[0]; const r = new FileReader(); r.onload = ()=>{
+      try{
+        const ss = JSON.parse(r.result);
+        if(ss.world && ss.world.length === world.length){ for(let i=0;i<world.length;i++) world[i]=ss.world[i]; }
+        Object.assign(player, ss.player || {}); inventory = ss.inventory || inventory; tools = ss.tools || tools; day = ss.day || day; timeOfDay = ss.timeOfDay||timeOfDay;
+        addLog('Imported save file.');
+      }catch(e){ addLog('Invalid save file'); }
+    }; r.readAsText(f);
+  }; inp.click();
+};
+
+// ---------- SOUND (WebAudio) ----------
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx = null;
+function initAudio(){
+  if(audioCtx) return;
+  audioCtx = new AudioCtx();
+  const master = audioCtx.createGain(); master.gain.value=0.3; master.connect(audioCtx.destination);
+  // ambient drone using oscillator + lowpass
+  const osc = audioCtx.createOscillator(); osc.type='sine'; osc.frequency.value=110; const g = audioCtx.createGain(); g.gain.value=0.02;
+  const lp = audioCtx.createBiquadFilter(); lp.type='lowpass'; lp.frequency.value=600;
+  osc.connect(g); g.connect(lp); lp.connect(master); osc.start();
+  // night chirps (periodic)
+  setInterval(()=>{
+    const t = audioCtx.currentTime; const o=audioCtx.createOscillator(); o.type='sine'; o.frequency.value=600 + Math.random()*600; const gg=audioCtx.createGain(); gg.gain.value=0.01; o.connect(gg); gg.connect(master); o.start(); o.stop(t+0.25);
+  }, 3000 + Math.random()*2000);
+}
+
+// ---------- RENDER LOOP ----------
+let last = performance.now();
+let fpsCounter=0, fpsTimer=0;
+let sprintToggle=false;
+function render(now){
+  const dt = Math.min(0.05, (now-last)/1000); last = now;
+  // time
+  timeOfDay += TIME_SPEED * dt * 60;
+  if(timeOfDay >= 24){ timeOfDay -= 24; day++; document.getElementById('dayn').textContent = day; }
+  document.getElementById('time').textContent = formatTime(timeOfDay);
+
+  // player movement
+  let mvx=0,mvy=0;
+  if(keys['w']||keys['arrowup']) mvy -= 1;
+  if(keys['s']||keys['arrowdown']) mvy += 1;
+  if(keys['a']||keys['arrowleft']) mvx -= 1;
+  if(keys['d']||keys['arrowright']) mvx += 1;
+  let speed = player.speed * (sprintToggle ? 1.8 : 1);
+  if(mvx!==0||mvy!==0){ const len = Math.hypot(mvx,mvy); mvx/=len; mvy/=len; player.x += mvx*speed*dt; player.y += mvy*speed*dt; player.stamina = Math.max(0, player.stamina - (sprintToggle?30*dt:3*dt)); } else { player.stamina = Math.min(100, player.stamina + 15*dt); }
+  player.x = Math.max(0, Math.min(WORLD_W-0.001, player.x)); player.y = Math.max(0, Math.min(WORLD_H-0.001, player.y));
+
+  // camera follow
+  const targetX = player.x - (canvas.width/(TILE*DPR))/2; const targetY = player.y - (canvas.height/(TILE*DPR))/2;
+  cam.x += (targetX - cam.x) * Math.min(1, dt*6); cam.y += (targetY - cam.y) * Math.min(1, dt*6);
+
+  // enemy behavior at night
+  if(timeOfDay>=18 || timeOfDay<6){
+    if(enemies.length===0) spawnEnemiesForNight();
+    enemyAI(dt);
+  } else {
+    enemies = [];
+  }
+
+  // draw
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  ctx.save(); ctx.scale(DPR, DPR);
+  const viewW = Math.ceil(canvas.width/(TILE*DPR)); const viewH = Math.ceil(canvas.height/(TILE*DPR));
+  const startX = Math.max(0, Math.floor(cam.x)-VIEW_PADDING); const startY = Math.max(0, Math.floor(cam.y)-VIEW_PADDING);
+  const endX = Math.min(WORLD_W-1, Math.floor(cam.x + viewW) + VIEW_PADDING); const endY = Math.min(WORLD_H-1, Math.floor(cam.y + viewH) + VIEW_PADDING);
+
+  for(let y=startY;y<=endY;y++){
+    for(let x=startX;x<=endX;x++){
+      const b = world[idx(x,y)];
+      const sx = Math.round((x - cam.x) * TILE); const sy = Math.round((y - cam.y) * TILE);
+      // textured tile using slight patterns
+      if(b===0){ ctx.fillStyle = '#0a0b0d'; ctx.fillRect(sx,sy,TILE,TILE); ctx.strokeStyle='rgba(255,255,255,0.02)'; ctx.strokeRect(sx,sy,TILE,TILE); }
+      else {
+        ctx.fillStyle = BLOCKS[b].color || '#fff'; ctx.fillRect(sx,sy,TILE,TILE);
+        // simple noise for texture
+        ctx.fillStyle = 'rgba(0,0,0,0.06)'; ctx.fillRect(sx, sy+TILE*0.6, TILE, TILE*0.4);
+      }
+      if(b===4){ ctx.fillStyle='rgba(255,255,255,0.04)'; ctx.fillRect(sx, sy + (Math.sin((x+y+performance.now()*0.002))*2), TILE, 2); }
+      // torches glow
+      if(b===8){ ctx.fillStyle='rgba(255,160,50,0.12)'; ctx.beginPath(); ctx.ellipse(sx+TILE/2, sy+TILE/2, TILE*1.4, TILE*1.4, 0,0,Math.PI*2); ctx.fill(); }
+      ctx.strokeStyle='rgba(0,0,0,0.06)'; ctx.strokeRect(sx,sy,TILE,TILE);
+    }
+  }
+
+  // draw enemies
+  enemies.forEach(e=>{
+    const ex=(e.x-cam.x)*TILE; const ey=(e.y-cam.y)*TILE;
+    ctx.fillStyle='rgba(200,80,80,0.95)'; ctx.beginPath(); ctx.arc(ex,ey,TILE*0.35,0,Math.PI*2); ctx.fill();
+  });
+
+  // draw player
+  const px = (player.x - cam.x) * TILE; const py = (player.y - cam.y) * TILE;
+  ctx.fillStyle='#ffd166'; ctx.fillRect(px - TILE*player.size/2, py - TILE*player.size/2, TILE*player.size, TILE*player.size);
+  ctx.strokeStyle='#ff8a00'; ctx.strokeRect(px - TILE*player.size/2, py - TILE*player.size/2, TILE*player.size, TILE*player.size);
+
+  // hover highlight
+  if(mousePos){
+    const hoverX = Math.floor(cam.x + (mousePos.x / (TILE*DPR))); const hoverY = Math.floor(cam.y + (mousePos.y / (TILE*DPR)));
+    if(inWorld(hoverX,hoverY)){
+      const sx = Math.round((hoverX - cam.x) * TILE); const sy = Math.round((hoverY - cam.y) * TILE);
+      ctx.strokeStyle='rgba(255,255,255,0.7)'; ctx.lineWidth=2; ctx.strokeRect(sx+1,sy+1,TILE-2,TILE-2); ctx.lineWidth=1;
+    }
+  }
+
+  // day/night overlay
+  const darkness = timeOfDay>=6 && timeOfDay<18 ? Math.max(0,1 - Math.abs(12 - timeOfDay)/6) : 1;
+  // compute ambient alpha (0 at noon, up to 0.7 at midnight)
+  let alpha = 0.0;
+  if(timeOfDay >= 6 && timeOfDay < 18){ alpha = (1 - (1 - Math.abs(12 - timeOfDay)/6))*0.0; } else { alpha = 0.5 + (Math.cos((timeOfDay/24)*Math.PI*2)*0.2); }
+  ctx.fillStyle = 'rgba(2,6,20,'+Math.min(0.7, alpha)+')'; ctx.fillRect(0,0,canvas.width/DPR,canvas.height/DPR);
+
+  ctx.restore();
+
+  // minimap update
+  renderMinimap();
+
+  // UI update
+  updateToolsUI();
+
+  window.requestAnimationFrame(render);
+}
+requestAnimationFrame(render);
+
+// ---------- UTIL ----------
+function tileColor(id){
+  switch(id){
+    case 0: return [10,11,13];
+    case 1: return [76,175,80];
+    case 2: return [141,85,36];
+    case 3: return [127,140,141];
+    case 4: return [52,152,219];
+    case 5: return [224,192,107];
+    case 6: return [160,82,45];
+    case 7: return [40,40,40];
+    case 8: return [255,184,107];
+    case 9: return [179,134,95];
+    default: return [100,100,100];
+  }
+}
+function addLog(t){ const el=document.getElementById('log'); const l=document.createElement('div'); l.textContent=t; el.prepend(l); while(el.children.length>6) el.removeChild(el.lastChild); }
+
+// ---------- MISC: Tools selection UI ----------
+const controls = document.getElementById('controls');
+['pickaxe','axe','shovel'].forEach(tool=>{
+  const b = document.createElement('button'); b.textContent = tool; b.onclick = ()=>{ equippedTool=tool; addLog('Equipped '+tool); updateToolsUI(); initAudio(); };
+  controls.appendChild(b);
+});
+
+// ---------- Initial UI population ----------
+createUI();
+renderMinimap();
+document.getElementById('dayn').textContent = day;
+document.getElementById('time').textContent = formatTime(timeOfDay);
+
+// Expose snapshot for developer console
+window.game = {world, BLOCKS, player, cam, inventory, tools};
+
+</script>
+</body>
+</html>
+index.html
+Displaying index.html.
